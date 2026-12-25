@@ -745,6 +745,65 @@ handle_fifo_line() {
     esac
 }
 
+# Read FIFO event lines from stdin, coalescing queued bursts so a backlog of
+# stale events (e.g., from an older Mac daemon or reconnect) only applies the
+# latest effective event instead of replaying every historical clipboard entry.
+consume_fifo_stream() {
+    local sawf="${1:-}"
+    local line next_line effective
+    local dropped
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$sawf" ]] && echo 1 > "$sawf"
+        [[ -z "$line" ]] && continue
+
+        effective="$line"
+        dropped=0
+
+        # Non-blocking poll (0ms overhead for single live events): drain any
+        # additional complete lines already buffered in the pipe.
+        while read -t 0 2>/dev/null; do
+            next_line=""
+            if IFS= read -r next_line; then
+                [[ -z "$next_line" ]] && continue
+                case "$next_line" in
+                    PING|ping)
+                        dropped=$((dropped + 1))
+                        ;;
+                    *)
+                        case "$effective" in
+                            PING|ping) ;;
+                            *) dropped=$((dropped + 1)) ;;
+                        esac
+                        effective="$next_line"
+                        ;;
+                esac
+            else
+                if [[ -n "$next_line" ]]; then
+                    case "$next_line" in
+                        PING|ping)
+                            dropped=$((dropped + 1))
+                            ;;
+                        *)
+                            case "$effective" in
+                                PING|ping) ;;
+                                *) dropped=$((dropped + 1)) ;;
+                            esac
+                            effective="$next_line"
+                            ;;
+                    esac
+                fi
+                break
+            fi
+        done
+
+        if [[ $dropped -gt 0 ]]; then
+            log_info "← coalesced FIFO burst (skipped $dropped older event(s))"
+        fi
+        handle_fifo_line "$effective"
+    done
+}
+
 run_inbound_fifo_worker() {
     log_info "Inbound worker: Mac FIFO push stream ($MACOS_EVENT_FIFO)"
     local backoff=1
@@ -801,19 +860,13 @@ EOF
             # shellcheck disable=SC2086
             ssh -S "$socket" -T $SSH_OPTS "$REMOTE_USER@$REMOTE_HOST" \
                 "$remote_fifo_cmd" \
-                2>"$errf" | while IFS= read -r line || [[ -n "$line" ]]; do
-                    echo 1 > "$sawf"
-                    handle_fifo_line "$line"
-                done
+                2>"$errf" | consume_fifo_stream "$sawf"
             rc=${PIPESTATUS[0]:-1}
         else
             # shellcheck disable=SC2086
             ssh -T $SSH_OPTS "$REMOTE_USER@$REMOTE_HOST" \
                 "$remote_fifo_cmd" \
-                2>"$errf" | while IFS= read -r line || [[ -n "$line" ]]; do
-                    echo 1 > "$sawf"
-                    handle_fifo_line "$line"
-                done
+                2>"$errf" | consume_fifo_stream "$sawf"
             rc=${PIPESTATUS[0]:-1}
         fi
         set -euo pipefail
@@ -1062,9 +1115,38 @@ Set DEBUG=true for verbose logs. journalctl --user -u clipboard-sync -f
 EOF
 }
 
+# On first startup (empty state files), record the current local clipboard
+# hashes so wl-paste --watch does not push pre-existing clipboard contents
+# during initialization.
+seed_initial_state() {
+    if [[ "$ENABLE_TEXT" == "true" ]] && [[ -z "$(read_text_hash)" ]]; then
+        local linux_text
+        linux_text=$(timeout 2 wl-paste -t text/plain 2>/dev/null || echo "")
+        if [[ ${#linux_text} -ge $MIN_LENGTH ]]; then
+            linux_text=$(ensure_utf8 "$linux_text")
+            with_lock write_text_hash "$(get_text_hash "$linux_text")"
+            log_debug "seeded initial text hash from local clipboard"
+        fi
+    fi
+
+    if [[ "$ENABLE_IMAGE" == "true" ]] && [[ -z "$(read_image_hash)" ]]; then
+        local image_type
+        image_type=$(timeout 2 wl-paste --list-types 2>/dev/null | grep -m1 "image/" || echo "")
+        if [[ -n "$image_type" ]]; then
+            local tmp_img="$TEMP_DIR/seed_img.$$.${image_type#image/}"
+            if timeout 2 wl-paste --type "$image_type" > "$tmp_img" 2>/dev/null && [[ -s "$tmp_img" ]]; then
+                with_lock write_image_hash "$(get_image_hash "$tmp_img")"
+                log_debug "seeded initial image hash from local clipboard"
+            fi
+            rm -f "$tmp_img"
+        fi
+    fi
+}
+
 # === DAEMON SUPERVISOR ===
 run_daemon() {
     setup
+    seed_initial_state
 
     if [[ "$SSH_MUX_ENABLED" == "true" ]]; then
         if ensure_ssh_master; then

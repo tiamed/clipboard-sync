@@ -62,6 +62,48 @@ handle_fifo_line "TEXT:$b64"
 handle_fifo_line "PING"
 pass "fifo line dispatch"
 
+# FIFO burst coalescing: a backlog of stale events must only apply the latest
+# effective event instead of replaying every historical clipboard entry.
+burst_log="$TEST_HOME/burst_handled"
+: > "$burst_log"
+handle_fifo_line() {
+    printf '%s\n' "$1" >> "$burst_log"
+}
+sawf="$TEST_HOME/saw"
+: > "$sawf"
+b64_1=$(printf 'first' | base64 -w0 2>/dev/null || printf 'first' | base64)
+b64_2=$(printf 'second' | base64 -w0 2>/dev/null || printf 'second' | base64)
+b64_3=$(printf 'third' | base64 -w0 2>/dev/null || printf 'third' | base64)
+printf 'TEXT:%s\nTEXT:%s\nTEXT:%s\nPING\n' "$b64_1" "$b64_2" "$b64_3" | consume_fifo_stream "$sawf"
+[[ "$(wc -l < "$burst_log" | tr -d ' ')" == "1" ]] || fail "expected 1 coalesced event, got $(cat "$burst_log")"
+[[ "$(cat "$burst_log")" == "TEXT:$b64_3" ]] || fail "expected newest non-PING event TEXT:$b64_3, got $(cat "$burst_log")"
+[[ -s "$sawf" ]] || fail "saw file should be marked"
+pass "FIFO burst coalescing keeps only newest non-PING event"
+
+# Test seed_initial_state with a fake wl-paste binary on PATH (since timeout execs it).
+: > "$STATE_TEXT_HASH"
+: > "$STATE_IMAGE_HASH"
+mkdir -p "$TEST_HOME/bin"
+cat > "$TEST_HOME/bin/wl-paste" << 'EOF'
+#!/bin/bash
+if [[ "$*" == *"--list-types"* ]]; then
+    printf 'text/plain\n'
+else
+    printf '%s' "${FAKE_WL_PASTE_TEXT:-}"
+fi
+EOF
+chmod +x "$TEST_HOME/bin/wl-paste"
+orig_path="$PATH"
+export PATH="$TEST_HOME/bin:$PATH"
+FAKE_WL_PASTE_TEXT="preexisting-linux-text" seed_initial_state
+[[ "$(read_text_hash)" == "$(get_text_hash 'preexisting-linux-text')" ]] \
+    || fail "seed_initial_state should seed empty text_hash"
+FAKE_WL_PASTE_TEXT="newer-linux-text" seed_initial_state
+[[ "$(read_text_hash)" == "$(get_text_hash 'preexisting-linux-text')" ]] \
+    || fail "seed_initial_state must not overwrite existing text_hash"
+export PATH="$orig_path"
+pass "seed_initial_state initializes empty state without overwriting existing state"
+
 # Path validation (real apply_macos_imgfile; scp must not run)
 if apply_macos_imgfile "/etc/passwd"; then
     fail "should reject non-/tmp path"

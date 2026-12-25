@@ -65,7 +65,7 @@ func log(_ level: String, _ message: String) {
 
 final class IPCChannel {
     private let fifoPath: String
-    private var fifoWriter: FileHandle?
+    private var fifoFd: Int32 = -1
     private var socketClients: [Int32] = []
     private let queue = DispatchQueue(label: "clipboard-sync.ipc")
 
@@ -74,6 +74,12 @@ final class IPCChannel {
         setupFIFO()
         if let socketPath = socketPath {
             setupSocket(path: socketPath)
+        }
+    }
+
+    deinit {
+        if fifoFd >= 0 {
+            _ = close(fifoFd)
         }
     }
 
@@ -111,13 +117,79 @@ final class IPCChannel {
             return
         }
 
-        // O_RDWR so writes never block when no Linux reader is attached yet.
-        let fd = open(fifoPath, O_RDWR | O_NONBLOCK)
-        if fd < 0 {
-            log("ERROR", "failed to open FIFO: \(errno)")
-        } else {
-            fifoWriter = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            log("INFO", "FIFO ready at \(fifoPath)")
+        // Do not open with O_RDWR: holding the read end open would cause the
+        // kernel pipe buffer to accumulate every clipboard change while no
+        // Linux reader is connected, replaying a flood of stale entries on
+        // first connect. Instead, open O_WRONLY|O_NONBLOCK lazily on broadcast.
+        log("INFO", "FIFO ready at \(fifoPath)")
+    }
+
+    private func closeFIFOWriter() {
+        if fifoFd >= 0 {
+            _ = close(fifoFd)
+            fifoFd = -1
+        }
+    }
+
+    private func writeToFIFO(_ payload: Data) {
+        if fifoFd < 0 {
+            let fd = open(fifoPath, O_WRONLY | O_NONBLOCK)
+            if fd < 0 {
+                if errno == ENXIO {
+                    // No reader attached — drop instead of buffering stale history.
+                    log("DEBUG", "no FIFO reader attached; dropping event")
+                } else {
+                    log("ERROR", "failed to open FIFO for writing: \(errno)")
+                }
+                return
+            }
+            fifoFd = fd
+            log("INFO", "FIFO reader connected")
+        }
+
+        var totalWritten = 0
+        let count = payload.count
+        var failed = false
+
+        payload.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            while totalWritten < count {
+                let n = Darwin.write(fifoFd, base.advanced(by: totalWritten), count - totalWritten)
+                if n > 0 {
+                    totalWritten += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    let err = errno
+                    if err == EAGAIN || err == EWOULDBLOCK {
+                        // Allow large payloads (> PIPE_BUF / 64KiB) to drain briefly
+                        // before giving up on a stalled reader.
+                        var pfd = pollfd(fd: fifoFd, events: Int16(POLLOUT), revents: 0)
+                        let prc = Darwin.poll(&pfd, 1, 500)
+                        if prc > 0 && (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) == 0 {
+                            continue
+                        }
+                        log("WARN", "FIFO buffer full; dropping event")
+                        if totalWritten > 0 {
+                            // Avoid leaving a partial line in the FIFO.
+                            closeFIFOWriter()
+                        }
+                    } else if err == EPIPE {
+                        log("INFO", "FIFO reader disconnected; closing writer")
+                        closeFIFOWriter()
+                    } else {
+                        log("ERROR", "FIFO write failed (errno=\(err)); closing writer")
+                        closeFIFOWriter()
+                    }
+                    failed = true
+                    break
+                }
+            }
+        }
+
+        if !failed && fifoFd >= 0 {
+            // Best-effort; fsync on FIFOs often returns EINVAL — ignore.
+            _ = Darwin.fsync(fifoFd)
         }
     }
 
@@ -176,11 +248,7 @@ final class IPCChannel {
             var payload = event
             payload.append(Data("\n".utf8))
 
-            if let writer = self.fifoWriter {
-                writer.write(payload)
-                // Best-effort; fsync on FIFOs often returns EINVAL — ignore.
-                _ = Darwin.fsync(writer.fileDescriptor)
-            }
+            self.writeToFIFO(payload)
 
             var alive: [Int32] = []
             for fd in self.socketClients {
@@ -308,6 +376,8 @@ NSSetUncaughtExceptionHandler { exception in
     log("ERROR", exception.callStackSymbols.joined(separator: "\n"))
     exit(1)
 }
+
+signal(SIGPIPE, SIG_IGN)
 
 let config = parseArguments()
 let ipc = IPCChannel(fifoPath: config.fifoPath, socketPath: config.socketPath)
